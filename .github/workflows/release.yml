@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-2022
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EVENT_NAME: ${{ github.event_name }}
+      REF_NAME: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # Manual runs always build the latest commit of the default branch.
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.default_branch || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Restore NuGet packages
+        shell: pwsh
+        run: nuget restore SteamEmuUtility.csproj -PackagesDirectory packages -NonInteractive
+
+      - name: Download Playnite Toolbox
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'SteamEmuUtility-CI' }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/JosefNemec/Playnite/releases/latest' -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -match '^\d+(\.\d+)*\.7z$' } | Select-Object -First 1
+          if (-not $asset) { throw 'Playnite portable 7z asset not found' }
+
+          $archive = Join-Path $env:RUNNER_TEMP 'playnite.7z'
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $archive $asset.browser_download_url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download Playnite archive ($LASTEXITCODE)" }
+
+          $sevenZip = @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe') |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $sevenZip) { $sevenZip = (Get-Command 7z -ErrorAction Stop).Source }
+
+          $dest = Join-Path $env:RUNNER_TEMP 'playnite'
+          if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+          & $sevenZip x $archive "-o$dest" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract Playnite archive ($LASTEXITCODE)" }
+
+          $toolbox = Get-ChildItem $dest -Recurse -Filter 'Toolbox.exe' | Select-Object -First 1
+          if (-not $toolbox) { throw 'Toolbox.exe not found in Playnite archive' }
+          "TOOLBOX_PATH=$($toolbox.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build plugin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msbuildArgs = @(
+            'SteamEmuUtility.csproj',
+            '/p:Configuration=Release',
+            '/p:PreBuildEvent=',
+            '/p:PostBuildEvent=',
+            '/v:minimal',
+            '/nologo'
+          )
+
+          $refAsm = 'C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.6.2\mscorlib.dll'
+          if (-not (Test-Path $refAsm)) {
+            nuget install Microsoft.NETFramework.ReferenceAssemblies.net462 -Version 1.0.3 -OutputDirectory "$env:RUNNER_TEMP\refasm" -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw 'Failed to restore .NET Framework 4.6.2 reference assemblies' }
+            $override = Get-ChildItem "$env:RUNNER_TEMP\refasm" -Recurse -Filter 'mscorlib.dll' |
+              Where-Object { $_.FullName -match 'v4\.6\.2' } | Select-Object -First 1
+            if (-not $override) { throw '.NET Framework 4.6.2 reference assemblies not found' }
+            $frameworkRoot = Split-Path (Split-Path $override.DirectoryName -Parent) -Parent
+            $msbuildArgs += "/p:FrameworkPathOverride=$($override.DirectoryName)"
+            $msbuildArgs += "/p:TargetFrameworkRootPath=$frameworkRoot"
+          }
+
+          & msbuild @msbuildArgs
+          if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
+
+      - name: Pack extension
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $debugDir = Join-Path $PWD 'bin\Debug'
+          $releaseDir = Join-Path $PWD 'bin\Release'
+          if (Test-Path $releaseDir) { Remove-Item $releaseDir -Recurse -Force }
+          New-Item -ItemType Directory -Force $releaseDir | Out-Null
+
+          & $env:TOOLBOX_PATH pack $debugDir $releaseDir
+          $pext = Get-ChildItem $releaseDir -Filter '*.pext' | Select-Object -First 1
+          if (-not $pext) { throw 'Toolbox did not produce a .pext package' }
+
+          # Toolbox omits protobuf-net.dll (it expects Playnite's bundled 2.x), but SteamKit2 2.5.0 needs protobuf-net 3.x.
+          $protobuf = Join-Path $debugDir 'protobuf-net.dll'
+          if (-not (Test-Path $protobuf)) { throw "protobuf-net.dll not found at $protobuf" }
+
+          $tempZip = Join-Path $env:RUNNER_TEMP 'pext.zip'
+          $stage = Join-Path $env:RUNNER_TEMP 'pext_stage'
+          Copy-Item $pext.FullName $tempZip -Force
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          Expand-Archive -Path $tempZip -DestinationPath $stage -Force
+          Copy-Item $protobuf (Join-Path $stage 'protobuf-net.dll') -Force
+          Remove-Item $pext.FullName -Force
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $tempZip -Force
+          Move-Item $tempZip $pext.FullName -Force
+
+          $version = ((Select-String -Path 'extension.yaml' -Pattern '^Version:\s*(.+)$').Matches[0].Groups[1].Value).Trim()
+          "PEXT_PATH=$($pext.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PLUGIN_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Packed $($pext.Name) (version $version)"
+
+      - name: Publish GitHub release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:EVENT_NAME -eq 'workflow_dispatch') { "v$env:PLUGIN_VERSION" } else { $env:REF_NAME }
+          $sha = (git rev-parse HEAD).Trim()
+          $title = "Steam Emu Utility $env:PLUGIN_VERSION"
+
+          gh release view $tag 2>$null | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            if ($releaseExists) {
+              gh release delete $tag --yes --cleanup-tag
+            } else {
+              # Drop a stale tag so the release is recreated from the latest commit.
+              gh api --method DELETE "repos/$env:REPO/git/refs/tags/$tag" 2>$null | Out-Null
+            }
+            $ghArgs = @('release', 'create', $tag, $env:PEXT_PATH, '--target', $sha, '--title', $title, '--generate-notes')
+          } else {
+            if ($releaseExists) {
+              gh release delete $tag --yes
+            }
+            $ghArgs = @('release', 'create', $tag, $env:PEXT_PATH, '--title', $title, '--generate-notes')
+          }
+
+          if ($tag -match '-') { $ghArgs += '--prerelease' }
+          gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
